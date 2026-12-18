@@ -19,6 +19,9 @@ type simpleCompiler[Ctx any] struct {
 	entries         map[g_reflect.Type]*typeEntry[Ctx]
 	compileFns      [numKind]unsafe.Pointer
 	ifaceConvertFns map[g_reflect.Type]ifaceConvertFn
+	// entrySrc is used to look up entries for the dynamic types of interface values at walk time. For a thread-safe
+	// walker, this must be the thread-safe compiler's getEntry, not this compiler's.
+	entrySrc entrySrc[Ctx]
 }
 
 func newSimpleCompiler[Ctx any](register *Register[Ctx]) *simpleCompiler[Ctx] {
@@ -31,11 +34,13 @@ func newSimpleCompiler[Ctx any](register *Register[Ctx]) *simpleCompiler[Ctx] {
 		ifaceConvertFns[e.t] = e.fn
 	}
 	ifaceConvertFns[reflectType[any]()] = func(a any) unsafe.Pointer { return unsafe.Pointer(&a) }
-	return &simpleCompiler[Ctx]{
+	c := &simpleCompiler[Ctx]{
 		entries:         entries,
 		compileFns:      register.compileFns,
 		ifaceConvertFns: ifaceConvertFns,
 	}
+	c.entrySrc = c.getEntry
+	return c
 }
 
 func (c *simpleCompiler[Ctx]) getEntry(t g_reflect.Type) (entry *typeEntry[Ctx], err error) {
@@ -223,7 +228,7 @@ func (c *simpleCompiler[Ctx]) compileInterface(t g_reflect.Type, fn CompileInter
 	ifaceWalkFn := fn(g_reflect.ToReflectType(t))
 	ifaceMeta := ifaceMetadata[Ctx]{
 		typ:      t,
-		entrySrc: c.getEntry,
+		entrySrc: c.entrySrc,
 	}
 	return func(ctx Ctx, arg arg) error {
 		structWalker := Interface[Ctx]{meta: &ifaceMeta, arg: arg}
@@ -233,15 +238,17 @@ func (c *simpleCompiler[Ctx]) compileInterface(t g_reflect.Type, fn CompileInter
 
 type threadSafeCompiler[Ctx any] struct {
 	entries sync_map.Map[g_reflect.Type, *typeEntry[Ctx]]
-	inner   simpleCompiler[Ctx]
+	inner   *simpleCompiler[Ctx]
 	m       sync.Mutex
 }
 
 func newThreadSafeCompiler[Ctx any](register *Register[Ctx]) *threadSafeCompiler[Ctx] {
 	c := &threadSafeCompiler[Ctx]{
-		inner:   *newSimpleCompiler[Ctx](register),
+		inner:   newSimpleCompiler[Ctx](register),
 		entries: sync_map.Map[g_reflect.Type, *typeEntry[Ctx]]{},
 	}
+	// Interface values discovered while walking must go through the lock.
+	c.inner.entrySrc = c.getEntry
 	for t, entry := range c.inner.entries {
 		c.entries.Store(t, entry)
 	}

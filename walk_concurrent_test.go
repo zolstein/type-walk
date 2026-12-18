@@ -21,8 +21,29 @@ func TestConcurrent(t *testing.T) {
 		}
 	})
 
+	// Interface values are walked by dynamic type, so walking a struct holding an A or B compiles A or B at walk time.
+	tw.RegisterCompileStructFn(r, func(typ reflect.Type, reg tw.StructFieldRegister) tw.WalkStructFn[struct{}] {
+		for i := 0; i < typ.NumField(); i++ {
+			reg.RegisterField(i)
+		}
+		return func(ctx struct{}, s tw.Struct[struct{}]) error {
+			for i := 0; i < s.NumFields(); i++ {
+				if err := s.Field(i).Walk(ctx); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	})
+	tw.RegisterCompileInterfaceFn(r, func(reflect.Type) tw.WalkInterfaceFn[struct{}] {
+		return func(ctx struct{}, i tw.Interface[struct{}]) error {
+			return i.Walk(ctx)
+		}
+	})
+
 	type A int64
 	type B int64
+	type Holder struct{ V any }
 	type fn func(walker *tw.Walker[struct{}], i int64)
 
 	var start sync.WaitGroup
@@ -38,6 +59,20 @@ func TestConcurrent(t *testing.T) {
 	walkB := func(walker *tw.Walker[struct{}], i int64) {
 		start.Wait()
 		err := walker.Walk(struct{}{}, B(i))
+		require.NoError(t, err)
+		end.Done()
+	}
+
+	walkIfaceA := func(walker *tw.Walker[struct{}], i int64) {
+		start.Wait()
+		err := walker.Walk(struct{}{}, Holder{V: A(i)})
+		require.NoError(t, err)
+		end.Done()
+	}
+
+	walkIfaceB := func(walker *tw.Walker[struct{}], i int64) {
+		start.Wait()
+		err := walker.Walk(struct{}{}, Holder{V: B(i)})
 		require.NoError(t, err)
 		end.Done()
 	}
@@ -104,8 +139,12 @@ func TestConcurrent(t *testing.T) {
 			fns:  []fn{typeForA, walkA},
 		},
 		{
+			name: "walk-iface-two-types",
+			fns:  []fn{walkIfaceA, walkIfaceB},
+		},
+		{
 			name: "mix-all",
-			fns:  []fn{walkA, walkB, typeForA, typeForB},
+			fns:  []fn{walkA, walkB, walkIfaceA, walkIfaceB, typeForA, typeForB},
 		},
 	}
 
