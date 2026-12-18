@@ -66,6 +66,15 @@ func TestRegisterTypeFn(t *testing.T) {
 		a *int
 		b int
 	}{a: ptr(123), b: 456})
+	// Stored directly in interfaces from Go 1.26, but not before.
+	registerTypeFnHelper(t, struct {
+		_ struct{}
+		a *int
+	}{a: ptr(123)})
+	registerTypeFnHelper(t, struct {
+		_ [0]int
+		a *int
+	}{a: ptr(123)})
 
 	// Context types
 	registerCtxTypeFnHelper[struct{}](t)

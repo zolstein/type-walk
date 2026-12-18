@@ -9,17 +9,22 @@ import (
 	"unsafe"
 )
 
+// typeEntry holds the compiled walkFn for a type, and whether values of that type are stored directly in interfaces.
+type typeEntry[Ctx any] struct {
+	fn     walkFn[Ctx]
+	direct bool
+}
+
 type simpleCompiler[Ctx any] struct {
-	typeFns         map[g_reflect.Type]*walkFn[Ctx]
+	entries         map[g_reflect.Type]*typeEntry[Ctx]
 	compileFns      [numKind]unsafe.Pointer
 	ifaceConvertFns map[g_reflect.Type]ifaceConvertFn
 }
 
 func newSimpleCompiler[Ctx any](register *Register[Ctx]) *simpleCompiler[Ctx] {
-	typeFns := make(map[g_reflect.Type]*walkFn[Ctx], len(register.typeFns))
-	for i := range register.typeFns {
-		e := register.typeFns[i]
-		typeFns[e.t] = &e.fn
+	entries := make(map[g_reflect.Type]*typeEntry[Ctx], len(register.typeFns))
+	for _, e := range register.typeFns {
+		entries[e.t] = &typeEntry[Ctx]{fn: e.fn, direct: isDirectIface(e.t)}
 	}
 	ifaceConvertFns := make(map[g_reflect.Type]ifaceConvertFn, len(register.ifaceConvertFns)+1)
 	for _, e := range register.ifaceConvertFns {
@@ -27,14 +32,14 @@ func newSimpleCompiler[Ctx any](register *Register[Ctx]) *simpleCompiler[Ctx] {
 	}
 	ifaceConvertFns[reflectType[any]()] = func(a any) unsafe.Pointer { return unsafe.Pointer(&a) }
 	return &simpleCompiler[Ctx]{
-		typeFns:         typeFns,
+		entries:         entries,
 		compileFns:      register.compileFns,
 		ifaceConvertFns: ifaceConvertFns,
 	}
 }
 
-func (c *simpleCompiler[Ctx]) getFn(t g_reflect.Type) (fn *walkFn[Ctx], err error) {
-	fn, ok := c.typeFns[t]
+func (c *simpleCompiler[Ctx]) getEntry(t g_reflect.Type) (entry *typeEntry[Ctx], err error) {
+	entry, ok := c.entries[t]
 	if !ok {
 		if t == nil {
 			// This panics, rather than returning an error, because it's an easily preventable user error.
@@ -42,11 +47,11 @@ func (c *simpleCompiler[Ctx]) getFn(t g_reflect.Type) (fn *walkFn[Ctx], err erro
 			// Maybe we should have a way to specify a handler for a nil interface?
 			panic("cannot compile function for nil type")
 		}
-		fn = new(walkFn[Ctx])
-		c.typeFns[t] = fn
-		*fn, err = c.compileFn(t)
+		entry = &typeEntry[Ctx]{direct: isDirectIface(t)}
+		c.entries[t] = entry
+		entry.fn, err = c.compileFn(t)
 	}
-	return fn, err
+	return entry, err
 }
 
 func (c *simpleCompiler[Ctx]) compileFn(t g_reflect.Type) (walkFn[Ctx], error) {
@@ -76,7 +81,7 @@ func (c *simpleCompiler[Ctx]) compileFn(t g_reflect.Type) (walkFn[Ctx], error) {
 
 func (c *simpleCompiler[Ctx]) compileArray(t g_reflect.Type, fn CompileArrayFn[Ctx]) (walkFn[Ctx], error) {
 	arrayWalkFn := fn(g_reflect.ToReflectType(t))
-	elemFn, err := c.getFn(t.Elem())
+	elem, err := c.getEntry(t.Elem())
 	if err != nil {
 		return nil, err
 	}
@@ -84,7 +89,7 @@ func (c *simpleCompiler[Ctx]) compileArray(t g_reflect.Type, fn CompileArrayFn[C
 		typ:      t,
 		elemSize: t.Elem().Size(),
 		length:   t.Len(),
-		elemFn:   elemFn,
+		elemFn:   &elem.fn,
 	}
 	return func(ctx Ctx, arg arg) error {
 		structWalker := Array[Ctx]{meta: &arrayMeta, arg: arg}
@@ -94,13 +99,13 @@ func (c *simpleCompiler[Ctx]) compileArray(t g_reflect.Type, fn CompileArrayFn[C
 
 func (c *simpleCompiler[Ctx]) compilePtr(t g_reflect.Type, fn CompilePtrFn[Ctx]) (walkFn[Ctx], error) {
 	ptrWalkFn := fn(g_reflect.ToReflectType(t))
-	elemFn, err := c.getFn(t.Elem())
+	elem, err := c.getEntry(t.Elem())
 	if err != nil {
 		return nil, err
 	}
 	ptrMeta := ptrMetadata[Ctx]{
 		typ:    t,
-		elemFn: elemFn,
+		elemFn: &elem.fn,
 	}
 	return func(ctx Ctx, arg arg) error {
 		structWalker := Ptr[Ctx]{meta: &ptrMeta, arg: arg}
@@ -110,14 +115,14 @@ func (c *simpleCompiler[Ctx]) compilePtr(t g_reflect.Type, fn CompilePtrFn[Ctx])
 
 func (c *simpleCompiler[Ctx]) compileSlice(t g_reflect.Type, fn CompileSliceFn[Ctx]) (walkFn[Ctx], error) {
 	sliceWalkFn := fn(g_reflect.ToReflectType(t))
-	elemFn, err := c.getFn(t.Elem())
+	elem, err := c.getEntry(t.Elem())
 	if err != nil {
 		return nil, err
 	}
 	sliceMeta := sliceMetadata[Ctx]{
 		typ:      t,
 		elemSize: t.Elem().Size(),
-		elemFn:   elemFn,
+		elemFn:   &elem.fn,
 	}
 	return func(ctx Ctx, arg arg) error {
 		structWalker := Slice[Ctx]{meta: &sliceMeta, arg: arg}
@@ -147,14 +152,14 @@ func (c *simpleCompiler[Ctx]) compileStruct(t g_reflect.Type, fn CompileStructFn
 			offsets[len(offsets)-1] += f.Offset
 		}
 
-		fn, err := c.getFn(ft)
+		entry, err := c.getEntry(ft)
 		if err != nil {
 			return nil, err
 		}
 		meta.fieldInfo[i] = structFieldMetadata[Ctx]{
 			typ:    ft,
 			lookup: lookupFieldFn(offsets),
-			fn:     fn,
+			fn:     &entry.fn,
 		}
 	}
 	return func(ctx Ctx, arg arg) error {
@@ -186,19 +191,21 @@ func lookupFieldFn(offsets []uintptr) lookupFn {
 func (c *simpleCompiler[Ctx]) compileMap(t g_reflect.Type, fn CompileMapFn[Ctx]) (walkFn[Ctx], error) {
 	mapWalkFn := fn(g_reflect.ToReflectType(t))
 	keyType := t.Key()
-	keyFn, err := c.getFn(keyType)
+	keyEntry, err := c.getEntry(keyType)
 	if err != nil {
 		return nil, err
 	}
 	valType := t.Elem()
-	valFn, err := c.getFn(valType)
+	valEntry, err := c.getEntry(valType)
 	if err != nil {
 		return nil, err
 	}
 	mapMeta := mapMetadata[Ctx]{
-		typ:   t,
-		keyFn: keyFn,
-		valFn: valFn,
+		typ:       t,
+		keyFn:     &keyEntry.fn,
+		valFn:     &valEntry.fn,
+		keyDirect: keyEntry.direct,
+		valDirect: valEntry.direct,
 	}
 	if keyType.Kind() == reflect.Interface {
 		mapMeta.keyConvFn = c.ifaceConvertFns[keyType]
@@ -215,8 +222,8 @@ func (c *simpleCompiler[Ctx]) compileMap(t g_reflect.Type, fn CompileMapFn[Ctx])
 func (c *simpleCompiler[Ctx]) compileInterface(t g_reflect.Type, fn CompileInterfaceFn[Ctx]) (walkFn[Ctx], error) {
 	ifaceWalkFn := fn(g_reflect.ToReflectType(t))
 	ifaceMeta := ifaceMetadata[Ctx]{
-		typ:   t,
-		fnSrc: c.getFn,
+		typ:      t,
+		entrySrc: c.getEntry,
 	}
 	return func(ctx Ctx, arg arg) error {
 		structWalker := Interface[Ctx]{meta: &ifaceMeta, arg: arg}
@@ -225,7 +232,7 @@ func (c *simpleCompiler[Ctx]) compileInterface(t g_reflect.Type, fn CompileInter
 }
 
 type threadSafeCompiler[Ctx any] struct {
-	typeFns sync_map.Map[g_reflect.Type, *walkFn[Ctx]]
+	entries sync_map.Map[g_reflect.Type, *typeEntry[Ctx]]
 	inner   simpleCompiler[Ctx]
 	m       sync.Mutex
 }
@@ -233,18 +240,18 @@ type threadSafeCompiler[Ctx any] struct {
 func newThreadSafeCompiler[Ctx any](register *Register[Ctx]) *threadSafeCompiler[Ctx] {
 	c := &threadSafeCompiler[Ctx]{
 		inner:   *newSimpleCompiler[Ctx](register),
-		typeFns: sync_map.Map[g_reflect.Type, *walkFn[Ctx]]{},
+		entries: sync_map.Map[g_reflect.Type, *typeEntry[Ctx]]{},
 	}
-	for t, fn := range c.inner.typeFns {
-		c.typeFns.Store(t, fn)
+	for t, entry := range c.inner.entries {
+		c.entries.Store(t, entry)
 	}
 	return c
 }
 
-func (c *threadSafeCompiler[Ctx]) getFn(t g_reflect.Type) (fn *walkFn[Ctx], err error) {
-	// Check typeFns first before grabbing the lock. If it's here, we know it's non-nil, since it only exists in the
+func (c *threadSafeCompiler[Ctx]) getEntry(t g_reflect.Type) (entry *typeEntry[Ctx], err error) {
+	// Check entries first before grabbing the lock. If it's here, we know it's non-nil, since it only exists in the
 	// inner map until we actually return from this function. (There's no parallel vs recursive case.)
-	fn, ok := c.typeFns.Load(t)
+	entry, ok := c.entries.Load(t)
 	if !ok {
 		if t == nil {
 			// This panics, rather than returning an error, because it's an easily preventable user error.
@@ -257,17 +264,17 @@ func (c *threadSafeCompiler[Ctx]) getFn(t g_reflect.Type) (fn *walkFn[Ctx], err 
 		defer c.m.Unlock()
 
 		// Check again. If another thread tried to get the same type concurrently, it may have already added it.
-		fn, ok = c.typeFns.Load(t)
+		entry, ok = c.entries.Load(t)
 		if !ok {
-			// It's safe to call inner.getFn while holding the lock because no other threads will attempt to read or
-			// update its typeFns map concurrently.
-			// N.b. It might be slightly better to copy the full simpleCompiler.getFn implementation, make it work
-			// directly on typeFns, and explicitly check for nil values while not holding the lock.
-			fn, err = c.inner.getFn(t)
+			// It's safe to call inner.getEntry while holding the lock because no other threads will attempt to read or
+			// update its entries map concurrently.
+			// N.b. It might be slightly better to copy the full simpleCompiler.getEntry implementation, make it work
+			// directly on entries, and explicitly check for nil values while not holding the lock.
+			entry, err = c.inner.getEntry(t)
 			if err == nil {
-				c.typeFns.Store(t, fn)
+				c.entries.Store(t, entry)
 			}
 		}
 	}
-	return fn, err
+	return entry, err
 }

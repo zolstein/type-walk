@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-// After a successful compile, the thread-safe compiler must publish the fn to its lock-free map so later lookups
+// After a successful compile, the thread-safe compiler must publish the entry to its lock-free map so later lookups
 // don't take the mutex.
 func TestThreadSafeCompilerPublishesCompiledFn(t *testing.T) {
 	r := NewRegister[int]()
@@ -14,10 +14,10 @@ func TestThreadSafeCompilerPublishesCompiledFn(t *testing.T) {
 	})
 	c := newThreadSafeCompiler(r)
 	typ := reflectType[int]()
-	if _, err := c.getFn(typ); err != nil {
+	if _, err := c.getEntry(typ); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := c.typeFns.Load(typ); !ok {
-		t.Fatal("compiled fn was not stored in the lock-free map")
+	if _, ok := c.entries.Load(typ); !ok {
+		t.Fatal("compiled entry was not stored in the lock-free map")
 	}
 }

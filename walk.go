@@ -29,12 +29,12 @@ type TypeFn[Ctx any, In any] func(ctx Ctx, in *In) error
 
 // TypeFnFor returns a TypeFn to walk a value of a particular type.
 func TypeFnFor[In any, Ctx any](w *Walker[Ctx]) (TypeFn[Ctx, In], error) {
-	fnPtr, err := w.getFn(reflectType[In]())
+	entry, err := w.getEntry(reflectType[In]())
 	if err != nil {
 		return nil, err
 	}
 
-	fn := *(*unsafe.Pointer)(unsafe.Pointer(fnPtr))
+	fn := *(*unsafe.Pointer)(unsafe.Pointer(&entry.fn))
 	castFn := castTo[WalkFn[Ctx, In]](fn)
 
 	return func(ctx Ctx, in *In) error {
@@ -68,7 +68,7 @@ var (
 
 // Walker represents a collection of functions that can be used to walk a value using the Walk method.
 type Walker[Ctx any] struct {
-	getFn fnSrc[Ctx]
+	getEntry entrySrc[Ctx]
 }
 
 // NewWalker creates a new Walker from the registered functions in register.
@@ -78,59 +78,60 @@ func NewWalker[Ctx any](register *Register[Ctx], opts ...WalkerOpt) *Walker[Ctx]
 	for _, opt := range opts {
 		opt(cfg)
 	}
-	var getFn fnSrc[Ctx]
+	var getEntry entrySrc[Ctx]
 	if cfg.threadSafe {
-		getFn = newThreadSafeCompiler(register).getFn
+		getEntry = newThreadSafeCompiler(register).getEntry
 	} else {
-		getFn = newSimpleCompiler(register).getFn
+		getEntry = newSimpleCompiler(register).getEntry
 	}
 	return &Walker[Ctx]{
-		getFn: getFn,
+		getEntry: getEntry,
 	}
 }
 
 // Walk walks in, calling the registered for each value it encounters.
 func (w *Walker[Ctx]) Walk(ctx Ctx, in any) error {
-	return walk(w.getFn, ctx, in)
+	return walk(w.getEntry, ctx, in)
 }
 
-func walk[Ctx any](fnSrc fnSrc[Ctx], ctx Ctx, in any) error {
+func walk[Ctx any](entrySrc entrySrc[Ctx], ctx Ctx, in any) error {
 	t, p := g_reflect.TypeAndPtrOf(in)
-	fn, err := fnSrc(t)
+	entry, err := entrySrc(t)
 	if err != nil {
 		return err
 	}
 	arg := arg{
 		p:         p,
 		canAddr:   reflect.ValueOf(in).CanAddr(),
-		directPtr: isDirectIface(t),
+		directPtr: entry.direct,
 	}
-	return (*fn)(ctx, arg)
+	return entry.fn(ctx, arg)
 }
 
-type fnSrc[Ctx any] func(t g_reflect.Type) (*walkFn[Ctx], error)
-
-var kindOffset uintptr
-
-const indirFlag = 1 << 5
+type entrySrc[Ctx any] func(t g_reflect.Type) (*typeEntry[Ctx], error)
 
 func init() {
-	kindField := reflect.TypeOf(reflect.TypeOf(struct{}{})).Elem().Field(0).Type.Field(6)
-	if kindField.Name != "Kind_" {
-		panic("Field 'Kind_' for reflect.Type not found.")
+	// isDirectIface assumes the data word of an interface holding the zero value of an indirect type is non-nil. Check
+	// that it gives the expected answers for types whose representation doesn't vary between Go versions.
+	if !isDirectIface(reflectType[*int]()) ||
+		isDirectIface(reflectType[int]()) ||
+		isDirectIface(reflectType[struct{ a, b *int }]()) {
+		panic("type_walk: cannot detect which types are stored directly in interfaces")
 	}
-	if kt := kindField.Type.Kind(); kt != reflect.Uint8 {
-		panic("Field 'Kind_' for reflect.Type is not uint.")
-	}
-	kindOffset = kindField.Offset
 }
 
+// isDirectIface reports whether values of type t are stored directly in an interface's data word, rather than through
+// a pointer to the value.
+//
+// Rather than reading the runtime's type flags, whose location and meaning changed in Go 1.26, this asks reflect: the
+// interface data word for the zero value of a direct type is the (nil) value itself, while for an indirect type it
+// points at a zero value. This is computed once per type at compile time.
 func isDirectIface(t g_reflect.Type) bool {
-	tp := unsafe.Pointer(t)
-	kp := unsafe.Add(tp, kindOffset)
-	rawKind := *(*uint8)(kp)
-	res := rawKind&indirFlag != 0
-	return res
+	if t.Size() != unsafe.Sizeof(uintptr(0)) {
+		return false
+	}
+	_, p := g_reflect.TypeAndPtrOf(reflect.Zero(g_reflect.ToReflectType(t)).Interface())
+	return p == nil
 }
 
 // StructFieldRegister stores information about which fields to walk within a struct.
@@ -437,6 +438,8 @@ type mapMetadata[Ctx any] struct {
 	typ       g_reflect.Type
 	keyFn     *walkFn[Ctx]
 	valFn     *walkFn[Ctx]
+	keyDirect bool
+	valDirect bool
 	keyConvFn ifaceConvertFn
 	valConvFn ifaceConvertFn
 }
@@ -559,7 +562,7 @@ func (m MapKey[Ctx]) Walk(ctx Ctx) error {
 		a = arg{
 			p:         ptr,
 			canAddr:   false,
-			directPtr: isDirectIface(m.meta.typ.Key()),
+			directPtr: m.meta.keyDirect,
 		}
 	}
 
@@ -599,7 +602,7 @@ func (m MapValue[Ctx]) Walk(ctx Ctx) error {
 		a = arg{
 			p:         ptr,
 			canAddr:   false,
-			directPtr: isDirectIface(m.meta.typ.Elem()),
+			directPtr: m.meta.valDirect,
 		}
 	}
 
@@ -613,8 +616,8 @@ func (m MapValue[Ctx]) Interface() any {
 }
 
 type ifaceMetadata[Ctx any] struct {
-	typ   g_reflect.Type
-	fnSrc fnSrc[Ctx]
+	typ      g_reflect.Type
+	entrySrc entrySrc[Ctx]
 }
 
 // Interface represents an interface value.
@@ -632,7 +635,7 @@ func (i Interface[Ctx]) IsNil() bool {
 // The interface value must not be nil.
 func (i Interface[Ctx]) Walk(ctx Ctx) error {
 	iface := i.Interface()
-	return walk(i.meta.fnSrc, ctx, iface)
+	return walk(i.meta.entrySrc, ctx, iface)
 }
 
 // Interface returns the underlying value as an interface.
