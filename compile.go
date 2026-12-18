@@ -264,7 +264,7 @@ func (c *threadSafeCompiler[Ctx]) getFn(t g_reflect.Type) (fn *walkFn[Ctx], err 
 			// N.b. It might be slightly better to copy the full simpleCompiler.getFn implementation, make it work
 			// directly on typeFns, and explicitly check for nil values while not holding the lock.
 			fn, err = c.inner.getFn(t)
-			if err != nil {
+			if err == nil {
 				c.typeFns.Store(t, fn)
 			}
 		}
